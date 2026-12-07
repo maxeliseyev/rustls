@@ -239,6 +239,11 @@ impl Options {
             provider
                 .kx_groups
                 .retain(|kxg| groups.contains(&kxg.name()));
+            provider.kx_groups.sort_by_key(|kxg| {
+                groups
+                    .iter()
+                    .position(|group| *group == kxg.name())
+            });
         }
 
         if !matches!(self.selected_provider, SelectedProvider::Ring)
@@ -387,7 +392,15 @@ impl SelectedProvider {
                 }
             }
 
-            Self::Ring => ring::default_provider(),
+            #[expect(deprecated)]
+            Self::Ring => CryptoProvider {
+                kx_groups: vec![
+                    ring::kx_group::X25519,
+                    ring::kx_group::SECP256R1,
+                    ring::kx_group::SECP384R1,
+                ],
+                ..ring::default_provider()
+            },
         }
     }
 
@@ -2409,7 +2422,7 @@ impl compress::CertCompressor for RandomAlgorithm {
         let random_byte = {
             let mut bytes = [0];
             // nb. provider is irrelevant for this use
-            ring::default_provider()
+            aws_lc_rs::default_provider()
                 .secure_random
                 .fill(&mut bytes)
                 .unwrap();

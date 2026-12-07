@@ -47,7 +47,7 @@ fn tls12_handshake_fragmented() {
 
     let mut expected_client = TLS12_CLIENT_TRANSCRIPT_FRAGMENTED.to_vec();
     let mut expected_server = TLS12_SERVER_TRANSCRIPT_FRAGMENTED.to_vec();
-    if provider_is_aws_lc_rs() && cfg!(feature = "prefer-post-quantum") {
+    if provider_is_aws_lc_rs() {
         // client hello is larger for X25519MLKEM768
         expected_client.splice(0..0, ["EncodeTlsData", "EncodeTlsData"]);
         expected_server.splice(0..0, ["BlockedHandshake", "BlockedHandshake"]);
@@ -87,7 +87,7 @@ fn tls13_handshake_fragmented() {
     let mut expected_client = TLS13_CLIENT_TRANSCRIPT_FRAGMENTED.to_vec();
     let mut expected_server = TLS13_SERVER_TRANSCRIPT_FRAGMENTED.to_vec();
 
-    if provider_is_aws_lc_rs() && cfg!(feature = "prefer-post-quantum") {
+    if provider_is_aws_lc_rs() {
         // client hello is larger for X25519MLKEM768
         expected_client.splice(0..0, ["EncodeTlsData", "EncodeTlsData"]);
         expected_server.splice(0..0, ["BlockedHandshake", "BlockedHandshake"]);
@@ -898,16 +898,18 @@ fn tls13_packed_handshake() {
     }
 
     // regression test for https://github.com/rustls/rustls/issues/2040
-    let client_config = ClientConfig::builder_with_provider(unsafe_plaintext_crypto_provider(
-        provider::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(MockServerVerifier::rejects_certificate(
-        CertificateError::UnknownIssuer.into(),
-    )))
-    .with_no_client_auth();
+    let client_config =
+        ClientConfig::builder_with_provider(unsafe_plaintext_crypto_provider(CryptoProvider {
+            kx_groups: vec![provider::kx_group::X25519],
+            ..provider::default_provider()
+        }))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(MockServerVerifier::rejects_certificate(
+            CertificateError::UnknownIssuer.into(),
+        )))
+        .with_no_client_auth();
 
     let mut client =
         UnbufferedClientConnection::new(Arc::new(client_config), server_name("localhost")).unwrap();

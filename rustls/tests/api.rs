@@ -4401,15 +4401,9 @@ fn negotiated_ciphersuite_server_ignoring_client_preference() {
 }
 
 fn expected_kx_for_version(version: &SupportedProtocolVersion) -> NamedGroup {
-    match (
-        version.version,
-        provider_is_aws_lc_rs(),
-        provider_is_fips(),
-        cfg!(feature = "prefer-post-quantum"),
-    ) {
-        (ProtocolVersion::TLSv1_3, true, _, true) => NamedGroup::X25519MLKEM768,
-        (_, _, true, _) => NamedGroup::secp256r1,
-        (_, _, _, _) => NamedGroup::X25519,
+    match (version.version, provider_is_aws_lc_rs()) {
+        (ProtocolVersion::TLSv1_3, true) => NamedGroup::X25519MLKEM768,
+        _ => NamedGroup::secp384r1,
     }
 }
 
@@ -5691,7 +5685,7 @@ fn split_records(mut flight: &[u8]) -> Vec<Vec<u8>> {
 }
 
 mod test_quic {
-    use rustls::quic::{self, ConnectionCommon};
+    use rustls::quic::{self, ConnectionCommon, Space};
     use rustls::{CipherSuiteCommon, Tls13CipherSuite};
 
     use super::*;
@@ -5712,9 +5706,22 @@ mod test_quic {
             }
         };
 
-        recv.read_hs(&buf)?;
+        recv.read_hs_in_space(&buf, space(&buf))?;
         assert_eq!(recv.alert(), None);
         Ok(change)
+    }
+
+    /// The packet number space in which the handshake message(s) in `message` are sent
+    fn space(message: &[u8]) -> Space {
+        match message
+            .first()
+            .copied()
+            .map(HandshakeType::from)
+        {
+            Some(HandshakeType::ClientHello | HandshakeType::ServerHello) => Space::Initial,
+            Some(HandshakeType::NewSessionTicket) => Space::ApplicationData,
+            _ => Space::Handshake,
+        }
     }
 
     #[test]
@@ -6068,6 +6075,121 @@ mod test_quic {
     }
 
     #[test]
+    fn test_quic_server_config_check() {
+        let kt = KeyType::Ed25519;
+        let provider = provider::default_provider();
+        let server_config =
+            make_server_config_with_versions(kt, &[&rustls::version::TLS13], &provider);
+        assert_eq!(
+            server_config
+                .quic_initial_suite()
+                .unwrap()
+                .suite
+                .common
+                .suite,
+            CipherSuite::TLS13_AES_128_GCM_SHA256
+        );
+
+        #[cfg(feature = "tls12")]
+        assert_eq!(
+            make_server_config_with_versions(kt, &[&rustls::version::TLS12], &provider)
+                .quic_initial_suite()
+                .err(),
+            Some(Error::General(
+                "TLS 1.3 support is required for QUIC".into()
+            ))
+        );
+
+        let no_quic_provider = CryptoProvider {
+            cipher_suites: vec![TLS13_AES_128_GCM_SHA256_WITHOUT_QUIC],
+            ..provider::default_provider()
+        };
+        assert_eq!(
+            make_server_config(kt, &no_quic_provider)
+                .quic_initial_suite()
+                .err(),
+            Some(Error::General(
+                "a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets".into()
+            ))
+        );
+
+        let aes_256_provider = CryptoProvider {
+            cipher_suites: vec![provider::cipher_suite::TLS13_AES_256_GCM_SHA384],
+            ..provider::default_provider()
+        };
+        assert_eq!(
+            make_server_config(kt, &aes_256_provider)
+                .quic_initial_suite()
+                .err(),
+            Some(Error::General(
+                "a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets".into()
+            ))
+        );
+
+        let mut server_config = make_server_config(kt, &provider);
+        server_config.max_early_data_size = 5;
+        assert_eq!(
+            server_config.quic_initial_suite().err(),
+            Some(Error::General(
+                "QUIC sessions must set a max early data of 0 or 2^32-1".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_quic_client_config_check() {
+        let kt = KeyType::Ed25519;
+        let provider = provider::default_provider();
+        let client_config =
+            make_client_config_with_versions(kt, &[&rustls::version::TLS13], &provider);
+        assert_eq!(
+            client_config
+                .check_quic()
+                .unwrap()
+                .suite
+                .common
+                .suite,
+            CipherSuite::TLS13_AES_128_GCM_SHA256
+        );
+
+        #[cfg(feature = "tls12")]
+        assert_eq!(
+            make_client_config_with_versions(kt, &[&rustls::version::TLS12], &provider)
+                .check_quic()
+                .err(),
+            Some(Error::General(
+                "TLS 1.3 support is required for QUIC".into()
+            ))
+        );
+
+        let no_quic_provider = CryptoProvider {
+            cipher_suites: vec![TLS13_AES_128_GCM_SHA256_WITHOUT_QUIC],
+            ..provider::default_provider()
+        };
+        assert_eq!(
+            make_client_config(kt, &no_quic_provider)
+                .check_quic()
+                .err(),
+            Some(Error::General(
+                "a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets".into()
+            ))
+        );
+
+        let aes_256_provider = CryptoProvider {
+            cipher_suites: vec![provider::cipher_suite::TLS13_AES_256_GCM_SHA384],
+            ..provider::default_provider()
+        };
+        assert_eq!(
+            make_client_config(kt, &aes_256_provider)
+                .check_quic()
+                .err(),
+            Some(Error::General(
+                "a QUIC-compatible TLS13_AES_128_GCM_SHA256 is required for initial packets".into()
+            ))
+        );
+    }
+
+    #[test]
     fn test_quic_client_rejects_ticket_with_invalid_max_early_data_size() {
         let provider = provider::default_provider();
         let client_config = Arc::new(make_client_config_with_versions(
@@ -6120,7 +6242,7 @@ mod test_quic {
             let ticket = encoding::handshake_framing(HandshakeType::NewSessionTicket, body);
 
             assert_eq!(
-                client.read_hs(&ticket),
+                client.read_hs_in_space(&ticket, Space::ApplicationData),
                 expected,
                 "max_early_data_size {max_early_data_size:#x}"
             );
@@ -6140,13 +6262,16 @@ mod test_quic {
         .unwrap();
         assert_eq!(
             server
-                .read_hs(&encoding::client_hello(
-                    ProtocolVersion::TLSv1_2,
-                    &[0x12; 32],
-                    &[0x00],
-                    vec![CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256],
-                    vec![encoding::Extension::new_sig_algs()],
-                ))
+                .read_hs_in_space(
+                    &encoding::client_hello(
+                        ProtocolVersion::TLSv1_2,
+                        &[0x12; 32],
+                        &[0x00],
+                        vec![CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256],
+                        vec![encoding::Extension::new_sig_algs()],
+                    ),
+                    Space::Initial
+                )
                 .err(),
             Some(PeerIncompatible::Tls13RequiredForQuic.into())
         );
@@ -6166,13 +6291,16 @@ mod test_quic {
         .unwrap();
         assert_eq!(
             client
-                .read_hs(&encoding::server_hello(
-                    ProtocolVersion::TLSv1_2,
-                    &[0x12; 32],
-                    &[0],
-                    CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-                    vec![]
-                ))
+                .read_hs_in_space(
+                    &encoding::server_hello(
+                        ProtocolVersion::TLSv1_2,
+                        &[0x12; 32],
+                        &[0],
+                        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                        vec![]
+                    ),
+                    Space::Initial
+                )
                 .err(),
             Some(PeerIncompatible::ServerTlsVersionIsDisabledByOurConfig.into()),
         );
@@ -6197,7 +6325,9 @@ mod test_quic {
 
         let buf = encoding::basic_client_hello(vec![]);
         assert_eq!(
-            server.read_hs(buf.as_slice()).err(),
+            server
+                .read_hs_in_space(buf.as_slice(), Space::Initial)
+                .err(),
             Some(Error::PeerMisbehaved(
                 PeerMisbehaved::MissingQuicTransportParameters
             ))
@@ -6228,7 +6358,9 @@ mod test_quic {
             encoding::Extension::new_kx_groups(),
         ]);
         assert_eq!(
-            server.read_hs(buf.as_slice()).err(),
+            server
+                .read_hs_in_space(buf.as_slice(), Space::Initial)
+                .err(),
             Some(Error::PeerIncompatible(
                 PeerIncompatible::Tls13RequiredForQuic
             )),
@@ -6237,13 +6369,13 @@ mod test_quic {
 
     #[test]
     fn client_rejects_server_choosing_non_quic_suite() {
-        // we support [TLS13_AES_128_GCM_SHA256_WITHOUT_QUIC, TLS13_AES_256_GCM_SHA384].  our
-        // offer is [TLS13_AES_256_GCM_SHA384].  The server chooses TLS13_AES_128_GCM_SHA256_WITHOUT_QUIC
+        // we support [TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384_WITHOUT_QUIC].  our
+        // offer is [TLS13_AES_128_GCM_SHA256].  The server chooses TLS13_AES_256_GCM_SHA384_WITHOUT_QUIC
         // which we should reject.
         let provider = CryptoProvider {
             cipher_suites: vec![
-                TLS13_AES_128_GCM_SHA256_WITHOUT_QUIC,
-                provider::cipher_suite::TLS13_AES_256_GCM_SHA384,
+                provider::cipher_suite::TLS13_AES_128_GCM_SHA256,
+                TLS13_AES_256_GCM_SHA384_WITHOUT_QUIC,
             ],
             kx_groups: vec![provider::kx_group::SECP256R1],
             ..provider::default_provider()
@@ -6257,16 +6389,19 @@ mod test_quic {
         .unwrap();
         assert_eq!(
             client
-                .read_hs(&encoding::server_hello(
-                    ProtocolVersion::TLSv1_2,
-                    &[0x12; 32],
-                    &[0],
-                    CipherSuite::TLS13_AES_128_GCM_SHA256,
-                    vec![
-                        encoding::Extension::new_versions_server_tls13(),
-                        encoding::Extension::new_dummy_key_share_server()
-                    ]
-                ))
+                .read_hs_in_space(
+                    &encoding::server_hello(
+                        ProtocolVersion::TLSv1_2,
+                        &[0x12; 32],
+                        &[0],
+                        CipherSuite::TLS13_AES_256_GCM_SHA384,
+                        vec![
+                            encoding::Extension::new_versions_server_tls13(),
+                            encoding::Extension::new_dummy_key_share_server()
+                        ]
+                    ),
+                    Space::Initial
+                )
                 .err(),
             Some(PeerMisbehaved::SelectedUnofferedCipherSuite.into()),
         );
@@ -6296,6 +6431,32 @@ mod test_quic {
     /// nb. `Option::unwrap` is not const until rust 1.83.
     const TLS13_AES_128_GCM_SHA256_INNER: &Tls13CipherSuite =
         match provider::cipher_suite::TLS13_AES_128_GCM_SHA256.tls13() {
+            Some(inner) => inner,
+            None => unreachable!(),
+        };
+
+    /// TLS13_AES_256_GCM_SHA384 which doesn't support QUIC.
+    const TLS13_AES_256_GCM_SHA384_WITHOUT_QUIC: SupportedCipherSuite =
+        SupportedCipherSuite::Tls13(&Tls13CipherSuite {
+            common: CipherSuiteCommon {
+                suite: TLS13_AES_256_GCM_SHA384_INNER
+                    .common
+                    .suite,
+                hash_provider: TLS13_AES_256_GCM_SHA384_INNER
+                    .common
+                    .hash_provider,
+                confidentiality_limit: TLS13_AES_256_GCM_SHA384_INNER
+                    .common
+                    .confidentiality_limit,
+            },
+            hkdf_provider: TLS13_AES_256_GCM_SHA384_INNER.hkdf_provider,
+            aead_alg: TLS13_AES_256_GCM_SHA384_INNER.aead_alg,
+            quic: None,
+        });
+
+    /// nb. `Option::unwrap` is not const until rust 1.83.
+    const TLS13_AES_256_GCM_SHA384_INNER: &Tls13CipherSuite =
+        match provider::cipher_suite::TLS13_AES_256_GCM_SHA384.tls13() {
             Some(inner) => inner,
             None => unreachable!(),
         };
@@ -6536,7 +6697,9 @@ mod test_quic {
 
         // Read the message - this will put us into a joining handshake message state, buffering
         // 4096 bytes into the deframer buffer.
-        client.read_hs(&out).unwrap();
+        client
+            .read_hs_in_space(&out, Space::Initial)
+            .unwrap();
 
         // Read the message again - once more it isn't a complete message, so we'll try to
         // append another 4096 bytes into the deframer buffer.
@@ -6544,7 +6707,47 @@ mod test_quic {
         // If the deframer mishandles writing into the used buffer space this will panic with
         // an index out of range error:
         //   range end index 8192 out of range for slice of length 4096
-        client.read_hs(&out).unwrap();
+        client
+            .read_hs_in_space(&out, Space::Initial)
+            .unwrap();
+    }
+
+    #[test]
+    fn server_rejects_client_hello_spanning_spaces() {
+        let mut server = quic::ServerConnection::new(
+            Arc::new(make_server_config(
+                KeyType::EcdsaP256,
+                &provider::default_provider(),
+            )),
+            quic::Version::V2,
+            b"server params".to_vec(),
+        )
+        .unwrap();
+
+        let hello =
+            encoding::basic_client_hello(vec![encoding::Extension::new_quic_transport_params(
+                b"client params",
+            )]);
+        server
+            .read_hs_in_space(&hello[..10], Space::Initial)
+            .unwrap();
+
+        // the remainder of the ClientHello arrives in a different space
+        assert_eq!(
+            server
+                .read_hs_in_space(&hello[10..], Space::Handshake)
+                .unwrap_err(),
+            PeerMisbehaved::KeyEpochWithPendingFragment.into()
+        );
+        assert_eq!(server.alert(), Some(AlertDescription::UnexpectedMessage));
+
+        // the error is terminal
+        assert_eq!(
+            server
+                .read_hs_in_space(&hello[10..], Space::Initial)
+                .unwrap_err(),
+            PeerMisbehaved::KeyEpochWithPendingFragment.into()
+        );
     }
 } // mod test_quic
 
@@ -7835,6 +8038,7 @@ fn test_debug_server_name_from_string() {
 }
 
 #[cfg(all(feature = "ring", feature = "aws_lc_rs"))]
+#[expect(deprecated)]
 #[test]
 fn test_explicit_provider_selection() {
     let client_config = finish_client_config(
@@ -9149,18 +9353,39 @@ fn tls12_connection_fails_after_key_reaches_confidentiality_limit() {
 
     for i in 0..CONFIDENTIALITY_LIMIT {
         let message = format!("{i:08}");
-        client
+        let result = client
             .writer()
-            .write_all(message.as_bytes())
-            .unwrap();
+            .write_all(message.as_bytes());
         let (received, peer_closed) = receive(&mut client, &mut server);
 
         match i {
             1023 => {
+                let err = result.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(err.to_string(), Error::EncryptError.to_string());
+
+                // The send path stays closed: later writes fail too.
+                let err = client
+                    .writer()
+                    .write(b"more")
+                    .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(err.to_string(), Error::EncryptError.to_string());
+
+                // Vectored writes fail the same way (this is what
+                // tokio-rustls calls).
+                let err = client
+                    .writer()
+                    .write_vectored(&[IoSlice::new(b"more")])
+                    .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert_eq!(err.to_string(), Error::EncryptError.to_string());
+
                 assert!(peer_closed);
                 assert_eq!(received.len(), 0);
             }
             _ => {
+                result.unwrap();
                 assert!(!peer_closed);
                 assert_eq!(&received, message.as_bytes());
             }
@@ -9205,10 +9430,12 @@ fn tls12_connection_fails_after_alert_at_confidentiality_limit() {
     });
 
     // No application data may be encrypted with the exhausted key.
-    client
+    let err = client
         .writer()
         .write_all(b"later")
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), Error::EncryptError.to_string());
     raw_server.receive_and_decrypt(&mut client, |m| {
         assert_eq!(
             format!("{m:?}"),
@@ -9245,10 +9472,12 @@ fn tls12_write_is_not_split_across_confidentiality_limit() {
     assert_eq!(received, two_records);
 
     // With one record left, none of a two-record write is sent.
-    client
+    let err = client
         .writer()
         .write_all(&two_records)
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(err.to_string(), Error::EncryptError.to_string());
     let (received, peer_closed) = receive(&mut client, &mut server);
     assert!(peer_closed);
     assert_eq!(received.len(), 0);
@@ -9319,16 +9548,18 @@ fn tls13_packed_handshake() {
 
     // regression test for https://github.com/rustls/rustls/issues/2040
     // (did not affect the buffered api)
-    let client_config = ClientConfig::builder_with_provider(unsafe_plaintext_crypto_provider(
-        provider::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(MockServerVerifier::rejects_certificate(
-        CertificateError::UnknownIssuer.into(),
-    )))
-    .with_no_client_auth();
+    let client_config =
+        ClientConfig::builder_with_provider(unsafe_plaintext_crypto_provider(CryptoProvider {
+            kx_groups: vec![provider::kx_group::X25519],
+            ..provider::default_provider()
+        }))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(MockServerVerifier::rejects_certificate(
+            CertificateError::UnknownIssuer.into(),
+        )))
+        .with_no_client_auth();
 
     let mut client =
         ClientConnection::new(Arc::new(client_config), server_name("localhost")).unwrap();
@@ -9391,7 +9622,7 @@ fn hybrid_kx_component_share_offered_but_server_chooses_something_else() {
         kt,
         ClientConfig::builder_with_provider(
             CryptoProvider {
-                kx_groups: vec![&FakeHybrid, provider::kx_group::SECP384R1],
+                kx_groups: vec![&FakeHybrid, provider::kx_group::SECP256R1],
                 ..provider::default_provider()
             }
             .into(),
